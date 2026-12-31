@@ -141,8 +141,12 @@ export async function tick() {
     .filter(p => p.asset_class === 'option' && Number(p.qty || p.quantity || 0) !== 0);
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
-  if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
+  const now = new Date(); const today = now.toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
+  // Baseline = last tick equity before UTC rollover (closest to UTC midnight),
+  // not first-tick equity after the gap; fresh start mid-day falls back to now.
+  if (state.day !== today) { state.dayStartEquity = (state.day && Number.isFinite(state.lastEquity)) ? state.lastEquity : equity; state.day = today; state.dayStartAt = now.toISOString(); }
+  state.lastEquity = equity; state.lastTickAt = now.toISOString();
+  const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] options equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(3)}% positions=${pos.length} dry=${DRY_RUN}`);
 
@@ -161,6 +165,7 @@ export async function tick() {
       console.log(`[${p.symbol}] closing (${why}) qty=${qty} mark=${mark}`);
       await placeOrder(p.symbol, 'sell', qty, 'close');
       if (why==='stop-loss' && entry?.underlying) (state.cooldownUntil ||= {})[entry.underlying]=Date.now()+STOP_COOLDOWN_MS;
+      if (why==='daily hard halt flatten' && entry?.underlying) (state.cooldownUntil ||= {})[entry.underlying]=nextUtcMidnight;
       delete state.entries[p.symbol];
     }
   }
