@@ -26,7 +26,12 @@ const MAX_PREMIUM_PCT = 0.02;     // per position, of equity
 const MAX_POSITIONS = 2;
 const TAKE_PROFIT = 0.50;         // +50% of premium
 const STOP_LOSS = 0.40;           // -40% of premium
-const DAILY_LOSS_HALT_PCT = 0.01;
+const DAILY_SOFT_HALT_PCT = 0.005;
+const DAILY_HARD_HALT_PCT = 0.01;
+const DAILY_LOSS_HALT_PCT = DAILY_HARD_HALT_PCT;
+const CONFIRM_TICKS = 2;
+const STOP_COOLDOWN_MS = 8*3600e3;
+const MAX_TOTAL_PREMIUM_PCT = 0.03; // combined premium exposure cap
 const FAST = 12, SLOW = 48;
 const TREND_BAND = 0.001;         // 10bp deadband
 
@@ -71,9 +76,10 @@ export function signal(closes) {
   const slow = ema(closes.slice(-SLOW * 3), SLOW);
   const last = closes[closes.length - 1];
   const trend = (fast - slow) / slow;
-  if (trend > TREND_BAND) return { action: 'call', reason: `EMA trend +${(trend * 100).toFixed(3)}%`, last };
-  if (trend < -TREND_BAND) return { action: 'put', reason: `EMA trend ${(trend * 100).toFixed(3)}%`, last };
-  return { action: 'hold', reason: 'trend inside deadband', last };
+  const rets=closes.slice(-25).map((c,i,a)=>i?Math.log(c/a[i-1]):0).slice(1); const vol=Math.sqrt(rets.reduce((s,x)=>s+x*x,0)/rets.length);
+  if (trend > TREND_BAND) return { action: 'call', reason: `EMA trend +${(trend * 100).toFixed(3)}%`, last, vol };
+  if (trend < -TREND_BAND) return { action: 'put', reason: `EMA trend ${(trend * 100).toFixed(3)}%`, last, vol };
+  return { action: 'hold', reason: 'trend inside deadband', last, vol };
 }
 
 // Page through the option chain for an underlying and pick the contract
@@ -102,7 +108,7 @@ export async function pickContract(underlying, spot, type) {
 
 function loadState() {
   if (existsSync(STATE_FILE)) { try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* fresh */ } }
-  return { day: null, dayStartEquity: null, entries: {} };
+  return { day: null, dayStartEquity: null, entries: {}, confirm: {}, cooldownUntil: {} };
 }
 function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
 
@@ -127,13 +133,15 @@ async function placeOrder(symbol, side, qty, effect) {
 export async function tick() {
   const account = await api('/v1/account');
   const dom = account.domains?.find(d => d.domain === 'equities_options');
-  const equity = Number(dom?.domain_equity || 100000);
+  if (dom?.domain_equity == null) { console.log('[halt] equity unavailable; standing down (no default 100000)'); return {halted:true, reason:'no-equity'}; }
+  const equity = Number(dom.domain_equity);
+  if (!Number.isFinite(equity)||equity<=0) return {halted:true, reason:'no-equity'};
   const positions = await api('/v1/positions');
   const pos = (positions.positions || positions.items || [])
     .filter(p => p.asset_class === 'option' && Number(p.qty || p.quantity || 0) !== 0);
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
   if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] options equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(3)}% positions=${pos.length} dry=${DRY_RUN}`);
@@ -145,17 +153,20 @@ export async function tick() {
     const mark = Number(p.mark_price || 0);
     const expDays = p.expiration ? (Date.parse(p.expiration) - Date.now()) / 86400e3 : 99;
     let why = null;
-    if (dayPnlPct < -DAILY_LOSS_HALT_PCT) why = 'daily halt';
+    if (dayPnlPct < -DAILY_HARD_HALT_PCT) why = 'daily hard halt flatten';
     else if (expDays < 3) why = 'near expiry';
     else if (entry && mark > 0 && mark >= entry.premium * (1 + TAKE_PROFIT)) why = 'take-profit';
     else if (entry && mark > 0 && mark <= entry.premium * (1 - STOP_LOSS)) why = 'stop-loss';
     if (why && qty > 0) {
       console.log(`[${p.symbol}] closing (${why}) qty=${qty} mark=${mark}`);
       await placeOrder(p.symbol, 'sell', qty, 'close');
+      if (why==='stop-loss' && entry?.underlying) (state.cooldownUntil ||= {})[entry.underlying]=Date.now()+STOP_COOLDOWN_MS;
       delete state.entries[p.symbol];
     }
   }
-  if (dayPnlPct < -DAILY_LOSS_HALT_PCT) { saveState(state); return { halted: true }; }
+  const softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
+  if (softHalt) { console.log('[breaker] soft/hard halt: no new entries; exits already managed'); saveState(state); return { halted: true }; }
+  state.confirm ||= {}; state.cooldownUntil ||= {};
 
   // Entries: one long-premium contract per underlying, premium-capped.
   for (const underlying of UNDERLYINGS) {
@@ -164,7 +175,13 @@ export async function tick() {
     const closes = await candles(underlying);
     const sig = signal(closes);
     console.log(`[${underlying}] spot ${sig.last?.toFixed(2)} signal=${sig.action} (${sig.reason})`);
-    if (sig.action === 'hold') continue;
+    if (sig.action === 'hold') { state.confirm[underlying]=null; continue; }
+    const confirmed = (state.confirm[underlying]?.action===sig.action ? ++state.confirm[underlying].n : (state.confirm[underlying]={action:sig.action,n:1},1)) >= CONFIRM_TICKS;
+    if (!confirmed) { console.log(`[${underlying}] awaiting confirmation tick`); continue; }
+    if (Date.now() < (state.cooldownUntil[underlying]||0)) { console.log(`[${underlying}] stop-loss cooldown`); continue; }
+    const premiumUsed = Object.values(state.entries).reduce((s,e)=>s+(e.maxPremium||0),0);
+    const volScale = Math.min(1, 0.008/Math.max(sig.vol||0.008,1e-6));
+    if (premiumUsed + equity*MAX_PREMIUM_PCT*volScale > equity*MAX_TOTAL_PREMIUM_PCT) { console.log(`[${underlying}] total premium cap`); continue; }
     const contract = await pickContract(underlying, sig.last, sig.action);
     if (!contract) { console.log(`[${underlying}] no contract in 10-20d window`); continue; }
     console.log(`[${underlying}] pick ${contract.symbol} strike=${contract.strike} exp=${contract.expiration} (${contract.days.toFixed(1)}d)`);
@@ -174,7 +191,7 @@ export async function tick() {
     const fillPx = Number(res.order?.avg_fill_price || res.order?.fill_price || 0);
     state.entries[contract.symbol] = {
       premium: fillPx, at: new Date().toISOString(), underlying,
-      maxPremium: equity * MAX_PREMIUM_PCT,
+      maxPremium: equity * MAX_PREMIUM_PCT * volScale,
     };
     pos.push({ symbol: contract.symbol, underlying });
   }
