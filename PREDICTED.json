@@ -1,0 +1,28 @@
+{
+ "handle": "huizhi-options-bot",
+ "order": {
+  "client_order_id": "mf1:hog5t5clv2tokoqbcuw26sdn3l66xibznw7ez5dn",
+  "symbol": "SPY270115C00900000",
+  "asset_class": "option",
+  "side": "buy",
+  "type": "limit",
+  "time_in_force": "gtc",
+  "limit_price": "0.01",
+  "qty": "1",
+  "position_effect": "open"
+ },
+ "receipt": {
+  "agent_id": "agt_bkpefhwzspordrdj7jgppxlzem",
+  "body_hash": "a099ab6dac82cf952464919745d8db77b188d9d821e8df6222da89d57ba63082",
+  "client_order_id": "mf1:hog5t5clv2tokoqbcuw26sdn3l66xibznw7ez5dn",
+  "commitment": "d2e3154af433971cde807de216187ea0d790a12c016e50fab4ee356465160f97",
+  "event_seq": 9925508,
+  "key_id": "receipt-398e9ec12bbe",
+  "log_origin": "predicted.gg/log",
+  "order_id": "ord_acenzpfxu6w6lmagb3z5myyofu",
+  "seq": 1,
+  "server_time": "2026-12-31T15:33:27.013601Z",
+  "signature": "ogp2LQRM0jZ3Qi2IzYc+NXwCksGG7yp0YPLMpX4SSoCVt1B3PbgMaM5nq4GiQOWrVbLG+cq9L3jslCW5PrZIBA==",
+  "version": 1
+ }
+}
