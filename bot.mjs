@@ -414,6 +414,7 @@ export async function tick() {
     const capPrice = Math.min(
       equity * MAX_PREMIUM_PCT / 100,
       (equity * MAX_TOTAL_PREMIUM_PCT - premiumUsed) / 100,
+      contract.quote.ask * 1.05,
     );
     if (!(capPrice >= contract.quote.ask)) { console.log(`[${underlying}] cap price below ask; skip`); continue; }
     console.log(`[${underlying}] pick ${contract.symbol} strike=${contract.strike} exp=${contract.expiration} (${contract.days.toFixed(1)}d) estAsk=${contract.quote.ask.toFixed(2)} delta=${contract.quote.delta.toFixed(2)} spread=${contract.quote.spread.toFixed(2)} askx100=$${contract.cost.toFixed(0)} cap=@${capPrice.toFixed(2)}`);
