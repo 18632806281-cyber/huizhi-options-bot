@@ -329,7 +329,10 @@ export async function tick() {
   const deficit = Math.max(0, TARGET_FILLS - fills);
   const urgency = deficit / Math.max(1, remainH); // fills needed per session hour
   const confirmNeeded = urgency >= 0.25 ? 1 : CONFIRM_TICKS;
-  const rotateAgeMs = urgency >= 0.5 ? 2 * 3600e3 : urgency >= 0.25 ? 4 * 3600e3 : 8 * 3600e3;
+  // museD plan (owner-approved 2027-01-01): fills 2, need +8 in the single
+  // 2027-01-04 session. When urgency>=1 rotate EVERY tick: close both
+  // positions and reopen same tick => up to 4 tagged fills/tick.
+  const rotateAgeMs = urgency >= 1 ? 0 : urgency >= 0.5 ? 2 * 3600e3 : urgency >= 0.25 ? 4 * 3600e3 : 8 * 3600e3;
   console.log(`[tick] options equity $${equity.toFixed(2)} nyseDay=${sess.date} open=${sess.open} dayPnl ${(dayPnlPct * 100).toFixed(3)}% positions=${pos.length} fills=${fills}/${TARGET_FILLS} remainSessionH=${remainH} urgency=${urgency.toFixed(2)} dry=${DRY_RUN}`);
 
   if (!sess.open) {
@@ -362,13 +365,13 @@ export async function tick() {
     const entry = state.entries[p.symbol];
     const mark = Number(p.mark_price || 0);
     const expDays = p.expiration ? (Date.parse(p.expiration) - Date.now()) / 86400e3 : 99;
-    const ageMs = entry?.at ? Date.now() - Date.parse(entry.at) : 0;
+    const ageMs = entry?.at ? Date.now() - Date.parse(entry.at) : Infinity; // no entry record (pre-existing position) still rotates
     let why = null;
     if (hardHalt) why = 'daily hard halt flatten';
     else if (expDays < 3) why = 'near expiry';
     else if (entry && entry.premium > 0 && mark > 0 && mark >= entry.premium * (1 + TAKE_PROFIT)) why = 'take-profit';
     else if (entry && entry.premium > 0 && mark > 0 && mark <= entry.premium * (1 - STOP_LOSS)) why = 'stop-loss';
-    else if (entry && deficit > 0 && ageMs >= rotateAgeMs) why = 'fills-rhythm rotation';
+    else if (deficit > 0 && ageMs >= rotateAgeMs) why = 'fills-rhythm rotation';
     if (why && qty > 0) {
       console.log(`[${p.symbol}] closing (${why}) qty=${qty} mark=${mark}`);
       await placeOrder(p.symbol, 'sell', qty, 'close');
@@ -395,7 +398,7 @@ export async function tick() {
     if (pos.some(p => (p.underlying || p.symbol).startsWith(underlying))) continue;
     if (Object.values(state.entries).some(e => e.underlying === underlying)) continue;
     const closes = await candles(underlying);
-    const band = urgency >= 0.5 ? TREND_BAND / 2 : TREND_BAND;
+    const band = urgency >= 1 ? 0 : urgency >= 0.5 ? TREND_BAND / 2 : TREND_BAND; // urgency>=1: any trend direction trades (call/put), no hold
     const sig = signal(closes, band);
     console.log(`[${underlying}] spot ${sig.last?.toFixed(2)} signal=${sig.action} (${sig.reason})`);
     if (sig.action === 'hold') { state.confirm[underlying] = null; continue; }
